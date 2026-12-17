@@ -37,9 +37,18 @@ class HostService : Service() {
         val projection = mpm.getMediaProjection(resultCode, data)
 
         val dm = resources.displayMetrics
-        val scale = minOf(1.0, 1920.0 / maxOf(dm.widthPixels, dm.heightPixels))
-        val w = ((dm.widthPixels * scale).toInt() / 16) * 16
-        val h = ((dm.heightPixels * scale).toInt() / 16) * 16
+        // Use the real panel size (incl. system bars) and always landscape: games run in
+        // landscape, and a portrait capture surface shrinks them to a thin strip.
+        // Native resolution unless the long side is above 4K.
+        val real = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION")
+        (getSystemService(DISPLAY_SERVICE) as android.hardware.display.DisplayManager)
+            .getDisplay(android.view.Display.DEFAULT_DISPLAY).getRealMetrics(real)
+        val longSide = maxOf(real.widthPixels, real.heightPixels)
+        val shortSide = minOf(real.widthPixels, real.heightPixels)
+        val scale = minOf(1.0, 3840.0 / longSide)
+        val w = ((longSide * scale).toInt() / 16) * 16
+        val h = ((shortSide * scale).toInt() / 16) * 16
 
         stats = Stats(w, h)
         encoder = ScreenEncoder(projection, w, h, dm.densityDpi,

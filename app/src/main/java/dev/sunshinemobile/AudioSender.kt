@@ -84,6 +84,57 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
         capture = Thread({ captureLoop(mp) }, "audio-capture").also { it.start() }
     }
 
+    /*
+     * Audio encryption, set up once per launch session and reused for every packet (no allocations).
+     * Moonlight (PC and Android) always asks for encrypted audio (featureFlags 0x20) and silently
+     * drops plaintext packets: AES-128-CBC + PKCS7, key = rikey,
+     * IV = big-endian (rikeyid + RTP seq) in the first 4 bytes, rest zero.
+     * CBC is done by hand on top of one reused AES/ECB cipher.
+     */
+    private var encSession: LaunchSession? = null
+    private var ecb: javax.crypto.Cipher? = null
+    private var rikeyId = 0
+    private val chain = ByteArray(16)
+    private val block = ByteArray(16)
+
+    /* Returns true if packets for the current session must be encrypted. */
+    private fun prepareCipher(): Boolean {
+        val s = StreamSession.current ?: return false
+        if (s !== encSession) {
+            encSession = s
+            val flags = s.announce["x-nv-general.featureFlags"]?.trim()?.toLongOrNull() ?: 0L
+            ecb = if ((flags and 0x20L) != 0L)
+                javax.crypto.Cipher.getInstance("AES/ECB/NoPadding").apply {
+                    init(javax.crypto.Cipher.ENCRYPT_MODE, javax.crypto.spec.SecretKeySpec(s.rikey, "AES"))
+                } else null
+            rikeyId = s.rikeyId
+            SessionLog.add("AUDIO encryption ${if (ecb != null) "on" else "off"} (featureFlags=$flags)")
+        }
+        return ecb != null
+    }
+
+    /* Encrypts src[0, len) into dst at off with PKCS7 padding. Returns the encrypted length. */
+    private fun encryptInto(seq: Int, src: ByteArray, len: Int, dst: ByteArray, off: Int): Int {
+        val c = ecb!!
+        val total = (len / 16 + 1) * 16
+        val pad = (total - len).toByte()
+        java.util.Arrays.fill(chain, 0)
+        val v = rikeyId + seq
+        chain[0] = (v shr 24).toByte(); chain[1] = (v shr 16).toByte(); chain[2] = (v shr 8).toByte(); chain[3] = v.toByte()
+        var i = 0
+        while (i < total) {
+            for (j in 0 until 16) {
+                val k = i + j
+                val b = if (k < len) src[k] else pad
+                block[j] = (b.toInt() xor chain[j].toInt()).toByte()
+            }
+            c.update(block, 0, 16, chain, 0)
+            System.arraycopy(chain, 0, dst, off + i, 16)
+            i += 16
+        }
+        return total
+    }
+
     /* Opus frame length in ms, as requested by the client in ANNOUNCE (default 5). */
     private fun packetMs(): Int {
         val v = StreamSession.current?.announce?.get("x-nv-aqos.packetDuration")?.trim()?.toIntOrNull() ?: 5
@@ -92,7 +143,7 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
 
     @SuppressLint("MissingPermission")
     private fun captureLoop(mp: MediaProjection) {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) // below the video thread
         if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             SessionLog.add("AUDIO: microphone/record-audio permission not granted (allow it in app settings)")
             return
@@ -126,14 +177,16 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
             val enc = OpusEncoder(48000, 2, OpusApplication.OPUS_APPLICATION_RESTRICTED_LOWDELAY)
             enc.setBitrate(AppSettings.int(ctx, AppSettings.AUDIO_KBPS, 96) * 1000)
             enc.setSignalType(OpusSignal.OPUS_SIGNAL_MUSIC)
-            enc.setComplexity(4)
+            enc.setComplexity(1) // pure-Java Opus: keep it light so it doesn't hold up video
 
             rec.startRecording()
             SessionLog.add("AUDIO capture started: ${ms}ms Opus frames, ${AppSettings.int(ctx, AppSettings.AUDIO_KBPS, 96)} kbps")
 
             val pcm = ShortArray(shorts)
             val opus = ByteArray(1275)
-            val pkt = ByteArray(12 + 1275)
+            val pkt = ByteArray(12 + 1275 + 16) // room for AES padding
+            val dgram = DatagramPacket(pkt, pkt.size)
+            val testTone = AppSettings.bool(ctx, AppSettings.AUDIO_TEST, false) // read once, not 200x per second
             var seq = 0
             var ts = 0
             var sent = 0L
@@ -147,7 +200,7 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
                     got += n
                 }
                 if (!captureRun) break
-                if (AppSettings.bool(ctx, AppSettings.AUDIO_TEST, false)) {
+                if (testTone) {
                     for (i in 0 until frame) {
                         val v = (Math.sin(phase) * 8000).toInt().toShort()
                         pcm[2 * i] = v; pcm[2 * i + 1] = v
@@ -167,9 +220,12 @@ class AudioSender(private val bindPort: Int, private val ctx: Context) : UdpProb
                 pkt[4] = (ts shr 24).toByte(); pkt[5] = (ts shr 16).toByte()
                 pkt[6] = (ts shr 8).toByte(); pkt[7] = ts.toByte()
                 pkt[8] = 0; pkt[9] = 0; pkt[10] = 0; pkt[11] = 0
-                System.arraycopy(opus, 0, pkt, 12, len)
+                val plen = if (prepareCipher()) encryptInto(seq, opus, len, pkt, 12)
+                    else { System.arraycopy(opus, 0, pkt, 12, len); len }
                 try {
-                    udp?.send(DatagramPacket(pkt, 12 + len, to))
+                    dgram.setData(pkt, 0, 12 + plen)
+                    dgram.socketAddress = to
+                    udp?.send(dgram)
                 } catch (e: Exception) {
                     SessionLog.add("AUDIO send error: $e")
                 }

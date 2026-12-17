@@ -35,7 +35,9 @@ class ScreenEncoder(
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            // No periodic keyframes (they are 5-15x a normal frame and stall the stream every second).
+            // Moonlight asks for one when it loses data; requestKeyFrame() handles that, like Sunshine.
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, -1)
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
             setInteger(MediaFormat.KEY_LATENCY, 1)
@@ -74,6 +76,8 @@ class ScreenEncoder(
     }
 
     private fun drainLoop(c: MediaCodec) {
+        // Video is the latency-critical path: run it above the audio capture thread.
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
         val info = MediaCodec.BufferInfo()
         var config: ByteArray? = null // SPS/PPS
         while (running) {

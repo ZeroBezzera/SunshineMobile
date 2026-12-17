@@ -26,15 +26,38 @@ class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
 
     private var frameIndex = 1
     private var lowSeq = 0
+    /* Moonlight reads streamPacketIndex as a 24-bit counter (>> 8, & 0xFFFFFF) and drops
+     * every packet that looks older than the last one. It must not wrap at 16 bits with the
+     * RTP sequence number, or the stream stalls for good after 65536 packets. */
+    private var packetIndex = 0
     private var pings = 0
     private var frames = 0
     private var sendErrors = 0
+    // Stall diagnostics (logged to logcat tag SMDiag and the session log).
+    private var lastSendNs = 0L
+    private var lastPtsUs = 0L
+    private var gapCount = 0
+    private var slowCount = 0
+
+    private fun diag(msg: String) {
+        android.util.Log.i("SMDiag", msg)
+        SessionLog.add(msg)
+    }
+
+    private fun timerSlackNs(): String = try {
+        java.io.File("/proc/thread-self/timerslack_ns").readText().trim()
+    } catch (e: Exception) { "?" }
 
     override fun start() {
         active = true
         Thread({
             try {
-                val s = DatagramSocket(null).apply { reuseAddress = true; bind(InetSocketAddress(bindPort)) }
+                val s = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    // Big send buffer so a whole keyframe fits without pausing the encoder thread.
+                    try { sendBufferSize = 4 * 1024 * 1024 } catch (_: Exception) {}
+                    bind(InetSocketAddress(bindPort))
+                }
                 udp = s
                 SessionLog.add("VIDEO socket bound on $bindPort")
                 val buf = ByteArray(2048)
@@ -48,6 +71,8 @@ class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
                             client = from
                             frameIndex = 1
                             lowSeq = 0
+                            packetIndex = 0
+                            lastSendNs = 0L; gapCount = 0; slowCount = 0
                         }
                         SessionLog.add("VIDEO client is ${p.address.hostAddress}:${p.port}")
                         onClientReady?.invoke()
@@ -89,6 +114,18 @@ class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
     fun sendFrame(frame: ByteArray, isKey: Boolean, ptsUs: Long) {
         val dst = client ?: return
         val s = udp ?: return
+        val t0 = System.nanoTime()
+        if (lastSendNs != 0L) {
+            val gapMs = (t0 - lastSendNs) / 1_000_000
+            val ptsGapMs = (ptsUs - lastPtsUs) / 1000
+            if (gapMs > 40) {
+                gapCount++
+                if (gapCount <= 30 || gapCount % 50 == 0)
+                    diag("VIDEO gap #$gapCount: ${gapMs}ms since last frame (capture gap ${ptsGapMs}ms)")
+            }
+        }
+        lastSendNs = t0
+        lastPtsUs = ptsUs
 
         val cfg = codecConfig
         val prefix = if (isKey && cfg != null && !startsWithSps(frame)) cfg else ByteArray(0)
@@ -118,7 +155,6 @@ class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
         val perBlock = (n + blocks - 1) / blocks
         val ts = ((ptsUs * 9L) / 100L).toInt()   // 90 kHz RTP clock
 
-        var burst = 0
         try {
             for (b in 0 until blocks) {
                 val first = b * perBlock
@@ -135,7 +171,7 @@ class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
                     pkt[6] = (ts shr 8).toByte()
                     pkt[7] = ts.toByte()
                     // bytes 12..15 reserved (zero)
-                    putLe32(pkt, 16, seq shl 8)                  // streamPacketIndex
+                    putLe32(pkt, 16, ((packetIndex + x) and 0xFFFFFF) shl 8) // streamPacketIndex (24-bit)
                     putLe32(pkt, 20, frameIndex)                 // frameIndex
                     var flags = 0x01                             // contains picture data
                     if (x == 0) flags = flags or 0x04            // start of frame (block)
@@ -146,18 +182,24 @@ class VideoSender(private val bindPort: Int) : UdpProbe(bindPort, "video") {
                     putLe32(pkt, 28, (x shl 12) or (count shl 22)) // fecInfo, 0% parity
                     System.arraycopy(body, (first + x) * chunk, pkt, 32, chunk)
                     s.send(DatagramPacket(pkt, pkt.size, dst))
-                    if (++burst >= 16) {
-                        burst = 0
-                        try { Thread.sleep(1) } catch (_: InterruptedException) {}
-                    }
                 }
                 lowSeq = (lowSeq + count) and 0xFFFF
+                packetIndex = (packetIndex + count) and 0xFFFFFF
             }
         } catch (e: Exception) {
             if (sendErrors++ < 3) SessionLog.add("VIDEO send error: $e")
         }
 
+        val sendMs = (System.nanoTime() - t0) / 1_000_000
+        if (sendMs > 8) {
+            slowCount++
+            if (slowCount <= 30 || slowCount % 50 == 0)
+                diag("VIDEO slow send #$slowCount: ${sendMs}ms for $n packets key=$isKey")
+        }
+
         frames++
+        if (frames == 1 || frames % 600 == 0)
+            diag("VIDEO stats: frame $frames, gaps>40ms=$gapCount, slow sends=$slowCount, timerslack=${timerSlackNs()}ns")
         if (frames <= 5 || frames % 300 == 0) {
             SessionLog.add("VIDEO frame #$frameIndex key=$isKey bytes=${frame.size} packets=$n")
         }
